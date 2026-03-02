@@ -1,0 +1,446 @@
+import { useState, useEffect, useRef } from "react";
+
+// ===== STORAGE HELPERS =====
+const STORAGE_KEY = "duty_roster_data";
+const ADMIN_KEY = "duty_roster_admins";
+
+const defaultAdmins = [{ username: "admin", password: "admin1234", name: "ผู้ดูแลระบบ" }];
+
+function loadData() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+
+function saveData(data) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+}
+
+function loadAdmins() {
+  try {
+    const raw = localStorage.getItem(ADMIN_KEY);
+    return raw ? JSON.parse(raw) : defaultAdmins;
+  } catch { return defaultAdmins; }
+}
+
+// ===== HELPERS =====
+const THAI_MONTHS = ["มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
+const THAI_DAYS = ["อา","จ","อ","พ","พฤ","ศ","ส"];
+const THAI_DAYS_FULL = ["อาทิตย์","จันทร์","อังคาร","พุธ","พฤหัสบดี","ศุกร์","เสาร์"];
+
+function getDaysInMonth(year, month) {
+  return new Date(year, month + 1, 0).getDate();
+}
+
+function getFirstDayOfMonth(year, month) {
+  return new Date(year, month, 1).getDay();
+}
+
+function formatDateKey(year, month, day) {
+  return `${year}-${String(month+1).padStart(2,"0")}-${String(day).padStart(2,"0")}`;
+}
+
+function isWeekend(year, month, day) {
+  const d = new Date(year, month, day).getDay();
+  return d === 0 || d === 6;
+}
+
+function getDayOfWeek(year, month, day) {
+  return new Date(year, month, day).getDay();
+}
+
+// Shift types
+function getDefaultShifts(year, month, day) {
+  const dow = getDayOfWeek(year, month, day);
+  if (dow === 0 || dow === 6) {
+    // Weekend: 08:30-16:30 AND 16:30-08:30 next day
+    return [
+      { id: "day", label: "08:30 - 16:30", color: "#f59e0b" },
+      { id: "night", label: "16:30 - 08:30", color: "#6366f1" },
+    ];
+  } else {
+    // Weekday: only 16:30-08:30
+    return [
+      { id: "night", label: "16:30 - 08:30 (วันรุ่งขึ้น)", color: "#6366f1" },
+    ];
+  }
+}
+
+// ===== MAIN APP =====
+export default function App() {
+  const today = new Date();
+  const [currentYear, setCurrentYear] = useState(today.getFullYear());
+  const [currentMonth, setCurrentMonth] = useState(today.getMonth());
+  const [rosterData, setRosterData] = useState(loadData());
+  const [admins] = useState(loadAdmins());
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [currentAdmin, setCurrentAdmin] = useState(null);
+  const [view, setView] = useState("dashboard"); // dashboard | login | history
+  const [selectedPerson, setSelectedPerson] = useState(null);
+  const [showAddModal, setShowAddModal] = useState(null); // { dateKey, shiftId, year, month, day }
+  const [showHolidayModal, setShowHolidayModal] = useState(null);
+  const [newName, setNewName] = useState("");
+  const [loginForm, setLoginForm] = useState({ username: "", password: "" });
+  const [loginError, setLoginError] = useState("");
+  const [lastUpdated, setLastUpdated] = useState(null);
+  const scrollRef = useRef(null);
+
+  useEffect(() => {
+    // Auto-scroll to today on mount
+    setTimeout(() => {
+      const todayEl = document.getElementById("today-row");
+      if (todayEl) todayEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 500);
+  }, []);
+
+  useEffect(() => {
+    saveData(rosterData);
+    setLastUpdated(new Date());
+  }, [rosterData]);
+
+  function handleLogin(e) {
+    e.preventDefault();
+    const admin = admins.find(a => a.username === loginForm.username && a.password === loginForm.password);
+    if (admin) {
+      setLoggedIn(true);
+      setCurrentAdmin(admin);
+      setLoginError("");
+      setView("dashboard");
+    } else {
+      setLoginError("ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง");
+    }
+  }
+
+  function handleLogout() {
+    setLoggedIn(false);
+    setCurrentAdmin(null);
+  }
+
+  function addPerson(dateKey, shiftId, name) {
+    if (!name.trim()) return;
+    setRosterData(prev => {
+      const updated = { ...prev };
+      if (!updated[dateKey]) updated[dateKey] = {};
+      if (!updated[dateKey][shiftId]) updated[dateKey][shiftId] = [];
+      if (!updated[dateKey][shiftId].includes(name.trim())) {
+        updated[dateKey][shiftId] = [...updated[dateKey][shiftId], name.trim()];
+      }
+      return updated;
+    });
+  }
+
+  function removePerson(dateKey, shiftId, name) {
+    setRosterData(prev => {
+      const updated = { ...prev };
+      if (updated[dateKey]?.[shiftId]) {
+        updated[dateKey][shiftId] = updated[dateKey][shiftId].filter(n => n !== name);
+      }
+      return updated;
+    });
+  }
+
+  function toggleHoliday(dateKey) {
+    setRosterData(prev => {
+      const updated = { ...prev };
+      if (!updated[dateKey]) updated[dateKey] = {};
+      updated[dateKey]._holiday = !updated[dateKey]._holiday;
+      return updated;
+    });
+  }
+
+  const daysInMonth = getDaysInMonth(currentYear, currentMonth);
+  const firstDay = getFirstDayOfMonth(currentYear, currentMonth);
+
+  // Collect all unique persons for history
+  const allPersons = new Set();
+  Object.values(rosterData).forEach(day => {
+    Object.entries(day).forEach(([k, v]) => {
+      if (k !== "_holiday" && Array.isArray(v)) v.forEach(n => allPersons.add(n));
+    });
+  });
+
+  function getPersonHistory(name) {
+    const entries = [];
+    Object.entries(rosterData).forEach(([dateKey, day]) => {
+      Object.entries(day).forEach(([shiftId, persons]) => {
+        if (shiftId !== "_holiday" && Array.isArray(persons) && persons.includes(name)) {
+          entries.push({ dateKey, shiftId });
+        }
+      });
+    });
+    return entries.sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+  }
+
+  const thaiYear = currentYear + 543;
+
+  return (
+    <div style={{ fontFamily: "'Sarabun', 'Noto Sans Thai', sans-serif", minHeight: "100vh", background: "linear-gradient(135deg, #0ea5e9 0%, #6366f1 50%, #a855f7 100%)", color: "#1e293b" }}>
+      <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;600;700;800&display=swap" rel="stylesheet" />
+
+      {/* HEADER */}
+      <header style={{ background: "rgba(255,255,255,0.15)", backdropFilter: "blur(20px)", borderBottom: "1px solid rgba(255,255,255,0.3)", padding: "0 24px", display: "flex", alignItems: "center", justifyContent: "space-between", height: 64, position: "sticky", top: 0, zIndex: 100 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ width: 40, height: 40, background: "linear-gradient(135deg,#fbbf24,#f59e0b)", borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20, boxShadow: "0 4px 12px rgba(245,158,11,0.4)" }}>📋</div>
+          <div>
+            <div style={{ color: "#fff", fontWeight: 800, fontSize: 17, lineHeight: 1.2 }}>ตารางครูเวร</div>
+            <div style={{ color: "rgba(255,255,255,0.8)", fontSize: 12 }}>ศูนย์ฝึกฯบ้านบึง</div>
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <button onClick={() => setView("dashboard")} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.4)", background: view === "dashboard" ? "rgba(255,255,255,0.3)" : "transparent", color: "#fff", cursor: "pointer", fontSize: 13, fontFamily: "inherit", fontWeight: 600 }}>📅 ตาราง</button>
+          <button onClick={() => setView("history")} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.4)", background: view === "history" ? "rgba(255,255,255,0.3)" : "transparent", color: "#fff", cursor: "pointer", fontSize: 13, fontFamily: "inherit", fontWeight: 600 }}>👤 รายบุคคล</button>
+          {loggedIn ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ color: "rgba(255,255,255,0.9)", fontSize: 13 }}>👋 {currentAdmin.name}</span>
+              <button onClick={handleLogout} style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.4)", background: "rgba(239,68,68,0.3)", color: "#fff", cursor: "pointer", fontSize: 12, fontFamily: "inherit" }}>ออกจากระบบ</button>
+            </div>
+          ) : (
+            <button onClick={() => setView("login")} style={{ padding: "6px 16px", borderRadius: 8, background: "linear-gradient(135deg,#fbbf24,#f59e0b)", color: "#1e293b", border: "none", cursor: "pointer", fontSize: 13, fontFamily: "inherit", fontWeight: 700, boxShadow: "0 4px 12px rgba(245,158,11,0.4)" }}>🔐 เข้าสู่ระบบ</button>
+          )}
+        </div>
+      </header>
+
+      {/* LAST UPDATED */}
+      {lastUpdated && (
+        <div style={{ textAlign: "center", padding: "6px", background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.8)", fontSize: 11 }}>
+          🕐 อัปเดตล่าสุด: {lastUpdated.toLocaleString("th-TH")}
+        </div>
+      )}
+
+      {/* LOGIN VIEW */}
+      {view === "login" && (
+        <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "calc(100vh - 130px)", padding: 24 }}>
+          <div style={{ background: "rgba(255,255,255,0.95)", borderRadius: 20, padding: 40, width: "100%", maxWidth: 380, boxShadow: "0 20px 60px rgba(0,0,0,0.2)" }}>
+            <div style={{ textAlign: "center", marginBottom: 28 }}>
+              <div style={{ fontSize: 40, marginBottom: 8 }}>🔐</div>
+              <h2 style={{ margin: 0, fontSize: 22, fontWeight: 800, color: "#1e293b" }}>เข้าสู่ระบบแอดมิน</h2>
+              <p style={{ margin: "6px 0 0", color: "#64748b", fontSize: 13 }}>สำหรับผู้มีสิทธิ์แก้ไขข้อมูลเท่านั้น</p>
+            </div>
+            <form onSubmit={handleLogin}>
+              <div style={{ marginBottom: 16 }}>
+                <label style={{ display: "block", fontSize: 13, fontWeight: 600, color: "#374151", marginBottom: 6 }}>ชื่อผู้ใช้</label>
+                <input value={loginForm.username} onChange={e => setLoginForm(p => ({ ...p, username: e.target.value }))} style={{ width: "100%", padding: "10px 14px", borderRadius: 10, border: "2px solid #e2e8f0", fontSize: 14, fontFamily: "inherit", outline: "none", boxSizing: "border-box", transition: "border-color 0.2s" }} onFocus={e => e.target.style.borderColor = "#6366f1"} onBlur={e => e.target.style.borderColor = "#e2e8f0"} />
+              </div>
+              <div style={{ marginBottom: 20 }}>
+                <label style={{ display: "block", fontSize: 13, fontWeight: 600, color: "#374151", marginBottom: 6 }}>รหัสผ่าน</label>
+                <input type="password" value={loginForm.password} onChange={e => setLoginForm(p => ({ ...p, password: e.target.value }))} style={{ width: "100%", padding: "10px 14px", borderRadius: 10, border: "2px solid #e2e8f0", fontSize: 14, fontFamily: "inherit", outline: "none", boxSizing: "border-box" }} />
+              </div>
+              {loginError && <div style={{ background: "#fee2e2", color: "#dc2626", padding: "10px 14px", borderRadius: 8, fontSize: 13, marginBottom: 16 }}>⚠️ {loginError}</div>}
+              <button type="submit" style={{ width: "100%", padding: "12px", background: "linear-gradient(135deg,#6366f1,#a855f7)", color: "#fff", border: "none", borderRadius: 12, fontSize: 15, fontFamily: "inherit", fontWeight: 700, cursor: "pointer", boxShadow: "0 4px 15px rgba(99,102,241,0.4)" }}>เข้าสู่ระบบ</button>
+            </form>
+            <p style={{ textAlign: "center", color: "#94a3b8", fontSize: 12, marginTop: 16 }}>ผู้เยี่ยมชมสามารถดูข้อมูลได้โดยไม่ต้องล็อคอิน</p>
+          </div>
+        </div>
+      )}
+
+      {/* HISTORY VIEW */}
+      {view === "history" && (
+        <div style={{ maxWidth: 900, margin: "0 auto", padding: 24 }}>
+          <div style={{ background: "rgba(255,255,255,0.95)", borderRadius: 20, padding: 24, boxShadow: "0 8px 32px rgba(0,0,0,0.1)" }}>
+            <h2 style={{ margin: "0 0 20px", fontSize: 20, fontWeight: 800, color: "#1e293b" }}>👤 ประวัติการปฏิบัติงานรายบุคคล</h2>
+            {[...allPersons].length === 0 ? (
+              <p style={{ color: "#64748b" }}>ยังไม่มีข้อมูลบุคลากร</p>
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 12, marginBottom: 20 }}>
+                {[...allPersons].sort().map(name => (
+                  <button key={name} onClick={() => setSelectedPerson(selectedPerson === name ? null : name)} style={{ padding: "12px 16px", borderRadius: 12, border: "2px solid", borderColor: selectedPerson === name ? "#6366f1" : "#e2e8f0", background: selectedPerson === name ? "linear-gradient(135deg,#eef2ff,#f5f3ff)" : "#fff", cursor: "pointer", fontFamily: "inherit", fontSize: 14, fontWeight: 600, color: "#1e293b", textAlign: "left", transition: "all 0.2s" }}>
+                    👤 {name}
+                  </button>
+                ))}
+              </div>
+            )}
+            {selectedPerson && (
+              <div>
+                <h3 style={{ fontSize: 17, fontWeight: 700, color: "#6366f1", marginBottom: 12 }}>📋 ประวัติการปฏิบัติงานของ {selectedPerson}</h3>
+                {getPersonHistory(selectedPerson).length === 0 ? (
+                  <p style={{ color: "#64748b" }}>ไม่พบข้อมูล</p>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {getPersonHistory(selectedPerson).map(({ dateKey, shiftId }) => {
+                      const [y, m, d] = dateKey.split("-").map(Number);
+                      const dow = getDayOfWeek(y, m - 1, d);
+                      const shifts = getDefaultShifts(y, m - 1, d);
+                      const shift = shifts.find(s => s.id === shiftId) || { label: shiftId, color: "#64748b" };
+                      return (
+                        <div key={dateKey + shiftId} style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 16px", background: "#f8fafc", borderRadius: 10, border: "1px solid #e2e8f0" }}>
+                          <div style={{ width: 8, height: 8, borderRadius: "50%", background: shift.color, flexShrink: 0 }} />
+                          <div style={{ fontWeight: 600, fontSize: 14 }}>{d} {THAI_MONTHS[m - 1]} {y + 543}</div>
+                          <div style={{ color: "#64748b", fontSize: 13 }}>({THAI_DAYS_FULL[dow]})</div>
+                          <div style={{ marginLeft: "auto", padding: "3px 10px", borderRadius: 6, background: shift.color + "22", color: shift.color, fontSize: 12, fontWeight: 600 }}>{shift.label}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* DASHBOARD VIEW */}
+      {view === "dashboard" && (
+        <div style={{ maxWidth: 1200, margin: "0 auto", padding: "20px 16px" }}>
+          {/* Stats */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 16, marginBottom: 24 }}>
+            {[
+              { icon: "👥", label: "บุคลากรทั้งหมด", value: allPersons.size + " คน", bg: "linear-gradient(135deg,#fbbf24,#f59e0b)" },
+              { icon: "📅", label: "เดือนปัจจุบัน", value: THAI_MONTHS[currentMonth], bg: "linear-gradient(135deg,#34d399,#10b981)" },
+              { icon: "📆", label: "ปีการศึกษา", value: "พ.ศ. " + thaiYear, bg: "linear-gradient(135deg,#818cf8,#6366f1)" },
+              { icon: "🗓️", label: "วันนี้", value: `${today.getDate()} ${THAI_MONTHS[today.getMonth()]}`, bg: "linear-gradient(135deg,#f472b6,#ec4899)" },
+            ].map(stat => (
+              <div key={stat.label} style={{ background: "rgba(255,255,255,0.95)", borderRadius: 16, padding: 20, boxShadow: "0 4px 20px rgba(0,0,0,0.08)", display: "flex", gap: 12, alignItems: "center" }}>
+                <div style={{ width: 44, height: 44, borderRadius: 12, background: stat.bg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20, flexShrink: 0 }}>{stat.icon}</div>
+                <div>
+                  <div style={{ fontSize: 11, color: "#64748b", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>{stat.label}</div>
+                  <div style={{ fontSize: 16, fontWeight: 800, color: "#1e293b" }}>{stat.value}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Month Navigator */}
+          <div style={{ background: "rgba(255,255,255,0.95)", borderRadius: 20, padding: 20, marginBottom: 20, boxShadow: "0 4px 20px rgba(0,0,0,0.08)" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <button onClick={() => { if (currentMonth === 0) { setCurrentMonth(11); setCurrentYear(y => y - 1); } else setCurrentMonth(m => m - 1); }} style={{ width: 40, height: 40, borderRadius: 10, border: "none", background: "linear-gradient(135deg,#e0e7ff,#c7d2fe)", cursor: "pointer", fontSize: 18, display: "flex", alignItems: "center", justifyContent: "center" }}>‹</button>
+              <div style={{ textAlign: "center" }}>
+                <div style={{ fontSize: 22, fontWeight: 800, color: "#1e293b" }}>{THAI_MONTHS[currentMonth]} {thaiYear}</div>
+                <div style={{ color: "#64748b", fontSize: 13 }}>{currentMonth + 1}/{currentYear}</div>
+              </div>
+              <button onClick={() => { if (currentMonth === 11) { setCurrentMonth(0); setCurrentYear(y => y + 1); } else setCurrentMonth(m => m + 1); }} style={{ width: 40, height: 40, borderRadius: 10, border: "none", background: "linear-gradient(135deg,#e0e7ff,#c7d2fe)", cursor: "pointer", fontSize: 18, display: "flex", alignItems: "center", justifyContent: "center" }}>›</button>
+            </div>
+          </div>
+
+          {/* Legend */}
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
+            {[
+              { color: "#6366f1", label: "เวร 16:30 - 08:30 (วันรุ่งขึ้น)" },
+              { color: "#f59e0b", label: "เวร 08:30 - 16:30 (วันหยุด)" },
+              { color: "#ef4444", label: "วันหยุดราชการ" },
+            ].map(l => (
+              <div key={l.label} style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.8)", padding: "5px 12px", borderRadius: 20, fontSize: 12 }}>
+                <div style={{ width: 10, height: 10, borderRadius: "50%", background: l.color }} />
+                <span style={{ color: "#374151", fontWeight: 600 }}>{l.label}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Calendar List - All days of month */}
+          <div ref={scrollRef} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {Array.from({ length: daysInMonth }, (_, i) => i + 1).map(day => {
+              const dateKey = formatDateKey(currentYear, currentMonth, day);
+              const dow = getDayOfWeek(currentYear, currentMonth, day);
+              const isToday = day === today.getDate() && currentMonth === today.getMonth() && currentYear === today.getFullYear();
+              const isWknd = isWeekend(currentYear, currentMonth, day);
+              const dayData = rosterData[dateKey] || {};
+              const isHoliday = dayData._holiday;
+              const shifts = getDefaultShifts(currentYear, currentMonth, day);
+              const showExtraShift = isHoliday && !isWknd;
+
+              const allShiftsToShow = isHoliday && !isWknd
+                ? [{ id: "day", label: "08:30 - 16:30 (วันหยุดราชการ)", color: "#ef4444" }, ...shifts]
+                : shifts;
+
+              return (
+                <div id={isToday ? "today-row" : undefined} key={day} style={{ background: isToday ? "linear-gradient(135deg, rgba(255,255,255,0.98), rgba(238,242,255,0.98))" : "rgba(255,255,255,0.92)", borderRadius: 16, padding: 16, boxShadow: isToday ? "0 0 0 3px #6366f1, 0 8px 32px rgba(99,102,241,0.15)" : "0 4px 16px rgba(0,0,0,0.06)", border: isHoliday ? "2px solid #ef4444" : "1px solid rgba(255,255,255,0.6)", transition: "all 0.2s" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
+                    <div style={{ width: 48, height: 48, borderRadius: 12, background: isToday ? "linear-gradient(135deg,#6366f1,#a855f7)" : isWknd ? "linear-gradient(135deg,#fbbf24,#f59e0b)" : "linear-gradient(135deg,#94a3b8,#64748b)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#fff", flexShrink: 0 }}>
+                      <span style={{ fontSize: 18, fontWeight: 800, lineHeight: 1 }}>{day}</span>
+                      <span style={{ fontSize: 10, opacity: 0.9 }}>{THAI_DAYS[dow]}</span>
+                    </div>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 15, color: "#1e293b" }}>
+                        {day} {THAI_MONTHS[currentMonth]} {thaiYear}
+                        {isToday && <span style={{ marginLeft: 8, padding: "2px 8px", background: "linear-gradient(135deg,#6366f1,#a855f7)", color: "#fff", borderRadius: 10, fontSize: 11, fontWeight: 700 }}>วันนี้</span>}
+                      </div>
+                      <div style={{ fontSize: 12, color: "#64748b" }}>{THAI_DAYS_FULL[dow]}{isHoliday ? " 🔴 วันหยุดราชการ" : ""}</div>
+                    </div>
+                    <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+                      {loggedIn && (
+                        <button onClick={() => toggleHoliday(dateKey)} style={{ padding: "5px 12px", borderRadius: 8, border: "1px solid", borderColor: isHoliday ? "#ef4444" : "#e2e8f0", background: isHoliday ? "#fee2e2" : "#f8fafc", color: isHoliday ? "#dc2626" : "#64748b", cursor: "pointer", fontSize: 12, fontFamily: "inherit", fontWeight: 600 }}>
+                          {isHoliday ? "✅ ยกเลิกวันหยุด" : "🔴 กำหนดวันหยุด"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Shifts */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {allShiftsToShow.map(shift => {
+                      const persons = dayData[shift.id] || [];
+                      return (
+                        <div key={shift.id} style={{ background: shift.color + "10", borderRadius: 10, padding: 10, border: `1px solid ${shift.color}30` }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: persons.length > 0 ? 8 : 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <div style={{ width: 8, height: 8, borderRadius: "50%", background: shift.color }} />
+                              <span style={{ fontSize: 13, fontWeight: 700, color: shift.color }}>{shift.label}</span>
+                            </div>
+                            {loggedIn && (
+                              <button onClick={() => { setShowAddModal({ dateKey, shiftId: shift.id }); setNewName(""); }} style={{ padding: "3px 10px", borderRadius: 6, border: `1px solid ${shift.color}`, background: shift.color + "20", color: shift.color, cursor: "pointer", fontSize: 12, fontFamily: "inherit", fontWeight: 600 }}>+ เพิ่ม</button>
+                            )}
+                          </div>
+                          {persons.length > 0 && (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                              {persons.map(name => (
+                                <div key={name} style={{ display: "flex", alignItems: "center", gap: 4, padding: "4px 10px", background: "#fff", borderRadius: 20, border: `1px solid ${shift.color}40`, fontSize: 13, fontWeight: 600, color: "#1e293b" }}>
+                                  👤 {name}
+                                  {loggedIn && <button onClick={() => removePerson(dateKey, shift.id, name)} style={{ marginLeft: 4, background: "none", border: "none", cursor: "pointer", color: "#ef4444", fontSize: 12, padding: 0, display: "flex", alignItems: "center" }}>✕</button>}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {persons.length === 0 && (
+                            <div style={{ fontSize: 12, color: "#94a3b8", fontStyle: "italic" }}>ยังไม่มีผู้ปฏิบัติงาน</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ADD PERSON MODAL */}
+      {showAddModal && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200, padding: 24 }}>
+          <div style={{ background: "#fff", borderRadius: 20, padding: 28, width: "100%", maxWidth: 380, boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }}>
+            <h3 style={{ margin: "0 0 16px", fontSize: 18, fontWeight: 800 }}>➕ เพิ่มผู้ปฏิบัติงาน</h3>
+            <p style={{ margin: "0 0 12px", color: "#64748b", fontSize: 13 }}>วันที่: {showAddModal.dateKey}</p>
+            <input
+              autoFocus
+              value={newName}
+              onChange={e => setNewName(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter") { addPerson(showAddModal.dateKey, showAddModal.shiftId, newName); setNewName(""); } }}
+              placeholder="ชื่อ-นามสกุล หรือตำแหน่ง..."
+              style={{ width: "100%", padding: "10px 14px", borderRadius: 10, border: "2px solid #e2e8f0", fontSize: 14, fontFamily: "inherit", outline: "none", boxSizing: "border-box", marginBottom: 12 }}
+            />
+            {/* Quick select from existing persons */}
+            {allPersons.size > 0 && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 12, color: "#64748b", marginBottom: 6, fontWeight: 600 }}>เลือกจากรายชื่อที่มี:</div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 100, overflowY: "auto" }}>
+                  {[...allPersons].sort().map(name => (
+                    <button key={name} onClick={() => setNewName(name)} style={{ padding: "3px 10px", borderRadius: 20, border: "1px solid #e2e8f0", background: newName === name ? "#eef2ff" : "#f8fafc", cursor: "pointer", fontSize: 12, fontFamily: "inherit", color: "#374151" }}>{name}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 8 }}>
+              <button onClick={() => { addPerson(showAddModal.dateKey, showAddModal.shiftId, newName); setNewName(""); setShowAddModal(null); }} style={{ flex: 1, padding: "10px", background: "linear-gradient(135deg,#6366f1,#a855f7)", color: "#fff", border: "none", borderRadius: 10, fontSize: 14, fontFamily: "inherit", fontWeight: 700, cursor: "pointer" }}>✅ เพิ่ม</button>
+              <button onClick={() => setShowAddModal(null)} style={{ padding: "10px 16px", background: "#f1f5f9", color: "#64748b", border: "none", borderRadius: 10, fontSize: 14, fontFamily: "inherit", cursor: "pointer" }}>ยกเลิก</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FOOTER */}
+      <div style={{ textAlign: "center", padding: "20px 16px", color: "rgba(255,255,255,0.6)", fontSize: 12 }}>
+        ตารางครูเวร ศูนย์ฝึกฯบ้านบึง • ระบบจัดการการปฏิบัติงาน
+      </div>
+    </div>
+  );
+}
